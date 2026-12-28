@@ -1,0 +1,144 @@
+name: build
+on:
+  push:
+    paths: ['*.zip']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Build
+        run: |
+          set -e
+          ZIP=$(ls -t *.zip | head -1)
+          echo "Using $ZIP"
+          unzip -q "$ZIP" -d work
+          cd work
+          ls -la
+
+          test -f base.apk.xz
+          xz -d -f base.apk.xz
+          ls -lh base.apk
+
+          if [ -f libmerge.tar.xz ]; then
+            xz -d -c libmerge.tar.xz | tar -xf -
+          fi
+
+          if [ -f seed/english_android_release_20261214-101335.zip.xz ]; then
+            xz -d -f seed/english_android_release_20261214-101335.zip.xz
+          fi
+
+          wget -q -O apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
+          java -jar apktool.jar d -f base.apk -o decoded
+
+          mkdir -p decoded/res/xml
+          if [ -f decoded/res/xml/network_security_config.xml ]; then
+            python3 - <<'PY'
+from pathlib import Path
+p = Path("decoded/res/xml/network_security_config.xml")
+t = p.read_text(encoding="utf-8")
+if "127.0.0.1" not in t and "</network-security-config>" in t:
+    inject = '''
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">127.0.0.1</domain>
+        <domain includeSubdomains="true">localhost</domain>
+    </domain-config>
+'''
+    t = t.replace("</network-security-config>", inject + "</network-security-config>")
+    p.write_text(t, encoding="utf-8")
+    print("nsc patched")
+else:
+    print("nsc ok")
+PY
+          else
+            printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' \
+              '<network-security-config>' \
+              '  <base-config cleartextTrafficPermitted="true" />' \
+              '</network-security-config>' > decoded/res/xml/network_security_config.xml
+          fi
+
+          python3 - <<'PY'
+from pathlib import Path
+p = Path("decoded/AndroidManifest.xml")
+t = p.read_text(encoding="utf-8")
+if "local.Boot" not in t:
+    prov = '        <provider android:name="local.Boot" android:authorities="com.zhenu.ftbloomgarden.bootlocal" android:exported="false" android:initOrder="100" />\n'
+    t = t.replace("</application>", prov + "    </application>")
+    if "usesCleartextTraffic" not in t:
+        t = t.replace("<application ", '<application android:usesCleartextTraffic="true" ', 1)
+    p.write_text(t, encoding="utf-8")
+    print("provider injected")
+else:
+    print("provider exists")
+PY
+
+          java -jar apktool.jar b decoded -o rebuilt.apk
+
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
+          mkdir classes dex
+          javac --release 8 -cp "$JAR" -d classes Boot.java
+          $BT/d8 --min-api 23 --lib "$JAR" --output dex $(find classes -name '*.class')
+          cp dex/classes.dex classes7.dex
+
+          mkdir -p assets/seed
+          if [ -f seed/english_android_release_20261214-101335.zip ]; then
+            cp seed/english_android_release_20261214-101335.zip assets/seed/
+          fi
+
+          zip -u rebuilt.apk classes7.dex
+          if [ -f assets/seed/english_android_release_20261214-101335.zip ]; then
+            zip -u rebuilt.apk assets/seed/english_android_release_20261214-101335.zip
+          fi
+          if [ -d libmerge/lib/arm64-v8a ]; then
+            (cd libmerge && zip -u ../rebuilt.apk lib/arm64-v8a/*)
+          fi
+
+          python3 - <<'PY'
+import zipfile, shutil, os
+src = "rebuilt.apk"
+tmp = "rebuilt_patch.apk"
+shutil.copy(src, tmp)
+with zipfile.ZipFile(src, "r") as zin:
+    items = {n: zin.read(n) for n in zin.namelist()}
+
+def patch_dex(data: bytes) -> bytes:
+    pairs = [
+        (b"https://cdn-ft-google-code-akamai.zhen-u.com/version.cfg",
+         b"http://127.0.0.1:8080/version.cfg?p=" + b"0" * 20),
+        (b"https://cdn-ft-google-code-akamai.zhen-u.com/version.cfg?",
+         b"http://127.0.0.1:8080/version.cfg?p=" + b"0" * 21),
+    ]
+    for a, b in pairs:
+        assert len(a) == len(b), (len(a), len(b))
+        if a in data:
+            data = data.replace(a, b)
+            print("patched", a[:48])
+    return data
+
+for name in list(items):
+    if name.endswith(".dex"):
+        items[name] = patch_dex(items[name])
+
+with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+    for n, data in items.items():
+        zout.writestr(n, data)
+os.replace(tmp, src)
+print("dex rewrite done")
+PY
+
+          $BT/zipalign -p -f 4 rebuilt.apk aligned.apk
+          $BT/apksigner sign --min-sdk-version 23 --ks k.p12 --ks-pass pass:android --ks-key-alias a --out flowers_island.apk aligned.apk
+          ls -lh flowers_island.apk
+          unzip -l flowers_island.apk | grep -E 'classes7|seed/|libegret|AndroidManifest' | head
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowers-island
+          path: work/flowers_island.apk
